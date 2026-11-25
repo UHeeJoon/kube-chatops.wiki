@@ -24,6 +24,8 @@ MLOps: Prometheus 메트릭 → Argo Workflows 학습 → MLflow 등록 → KSer
 |---|---|
 | [이미지 CI](이미지-CI) | 빌드 → ghcr.io → cosign 서명 → 배포 저장소 digest 갱신 |
 | [데모 앱과 부하 생성기](데모-앱과-부하-생성기) | demo-app 장애 주입, load-gen 부하 패턴 |
+| [MCP 서버](MCP-서버) | prometheus, loki, k8s 읽기 전용 도구, 인증, 제한, A2A 검토 |
+| [에이전트](에이전트) | LangGraph 조사 흐름, Claude 호출, 체크포인터, 예산과 상한 |
 | [진행 기록](진행-기록) | 날짜별로 한 일 |
 
 ## 디렉터리
