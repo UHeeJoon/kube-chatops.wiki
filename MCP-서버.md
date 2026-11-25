@@ -3,7 +3,7 @@
 에이전트가 클러스터를 **읽는** 유일한 통로. 서버마다 한 가지 데이터 소스만 맡고, 쓰기 기능은 없다.
 코드: `services/mcp-prometheus`, `services/mcp-loki`, `services/mcp-k8s`, 공통 `services/mcp-common`.
 
-## 무엇을
+## 도구 목록
 
 | 서버 | 도구 | 제한 |
 |---|---|---|
@@ -31,7 +31,7 @@ flowchart LR
 
 Hubble 서비스 맵 (11-26). 들어오는 건 agent(aiops)와 메트릭 수집(prometheus → 9090)뿐이고, 나가는 건 각 서버가 맡은 백엔드 하나씩이다 (mcp-prometheus → prometheus:9090, mcp-loki → loki:3100). mcp-k8s 의 API 서버 연결은 서비스 맵에 따로 그려지지 않는다.
 
-## 어떻게
+## 구현
 
 - **SDK**: 공식 Python MCP SDK **2.3.0**. 2.x 에서 `FastMCP` 가 `mcp.server.mcpserver.MCPServer` 로 바뀌었다 (`mcp.server.fastmcp` import 는 오류).
 - **전송**: Streamable HTTP `:8080/mcp`, `stateless_http=True`, `json_response=True`. 서버가 세션을 들고 있지 않아 재시작, 복제본 증가에 영향이 없다.
@@ -49,7 +49,7 @@ Alloy 가 붙이는 `service_name` 은 **컨테이너 이름**(`app`)이라 서�
 그래서 `service` 인자는 파드 이름 접두어로 고른다: `{namespace="demo", pod=~"demo-app-[a-z0-9]+(-[a-z0-9]+)?"}`.
 모델은 LogQL 을 직접 쓰지 않는다. 서버가 라벨과 검색어를 받아 쿼리를 만들고(값은 JSON 문자열로 이스케이프), ns 를 허용 목록으로 검사한다 → 다른 ns 로그를 볼 수 없다.
 
-## 왜
+## 설계 결정
 
 | 결정 | 이유 |
 |---|---|
@@ -58,7 +58,7 @@ Alloy 가 붙이는 `service_name` 은 **컨테이너 이름**(`app`)이라 서�
 | 결과 크기 상한 | LLM 입력 토큰 = 비용. 큰 결과는 요약 통계(min/max/avg/last)와 줄인 값만 |
 | stateless | 세션 고정(sticky) 불필요, 파드 교체 중에도 요청이 깨지지 않음 |
 
-### A2A 대신 MCP 인 이유 (2026-11-26 검토)
+### A2A 검토 (2026-11-26)
 
 - MCP 는 에이전트 → **도구**, A2A 는 에이전트 → **에이전트** 위임 규약이다. A2A 로 바꾸면 "조회 도구"가 각자 LLM 을 가진 "조회 에이전트"가 된다.
 - 보안: A2A 도 인증은 HTTP 계층(OAuth2, Bearer, mTLS)이라 이득이 없고, 하위 에이전트마다 LLM 이 생겨 **프롬프트 인젝션이 닿는 곳이 늘어난다**. 결정적 코드 도구가 감사와 검증이 쉽다.
