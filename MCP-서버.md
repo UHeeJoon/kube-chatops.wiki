@@ -1,72 +1,92 @@
 # MCP 서버
 
-에이전트가 클러스터를 **읽는** 유일한 통로. 서버마다 한 가지 데이터 소스만 맡고, 쓰기 기능은 없다.
-코드: `services/mcp-prometheus`, `services/mcp-loki`, `services/mcp-k8s`, 공통 `services/mcp-common`.
+> AI 에이전트가 클러스터의 메트릭·로그·파드 상태를 **읽기만** 할 수 있게 해 주는 도구 서버 3개. 에이전트가 클러스터를 보는 유일한 통로다.
+> 기간 11-26 · Python, MCP SDK 2.3, Prometheus, Loki, Kubernetes API · 코드 `services/mcp-prometheus`, `services/mcp-loki`, `services/mcp-k8s`, 공통 `services/mcp-common`
 
-## 도구 목록
+## 풀려는 문제
 
-| 서버 | 도구 | 제한 |
+에이전트가 장애를 조사하려면 메트릭, 로그, 쿠버네티스 상태를 봐야 한다. 가장 쉬운 방법은 에이전트에 쿠버네티스 권한을 주고 PromQL 이나 kubectl 을 마음대로 쓰게 하는 것이다.
+하지만 에이전트는 LLM 이 움직인다. 로그에 섞인 악의적인 문장(프롬프트 인젝션)에 속거나 그냥 잘못 판단하면, 넓은 권한이 그대로 사고로 이어진다.
+
+그래서 에이전트와 클러스터 사이에 도구 서버를 두었다. **MCP(Model Context Protocol)** 는 LLM 에이전트가 외부 도구를 부르는 표준 규약이다. 에이전트는 "이 서비스의 최근 에러 로그를 줘" 같은 정해진 도구만 부를 수 있고, 실제 쿼리를 어떻게 만들지, 어디까지 보여 줄지는 서버가 정한다.
+
+## 동작 방식
+
+서버는 데이터 소스마다 하나씩 셋이고, 쓰기 기능은 하나도 없다.
+
+| 서버 | 도구 | 읽는 곳 |
 |---|---|---|
-| mcp-prometheus | `query_instant`, `query_range`, `list_firing_alerts` | 기간 ≤ 360분, 시계열 ≤ 20, 점 ≤ 60개(간격 자동), PromQL 타임아웃 15~20초 |
-| mcp-loki | `search_logs`, `error_summary` | 허용 ns(`demo`)만, 기간 ≤ 120분, 줄 ≤ 100, 줄 길이 600자 |
-| mcp-k8s | `get_pod_status`, `get_events`, `describe_deployment`, `rollout_history` | 허용 ns(`demo`)만, RBAC 은 get/list 만 (secrets 없음) |
+| mcp-prometheus | `query_instant`, `query_range`, `list_firing_alerts` | Prometheus 메트릭과 알림 |
+| mcp-loki | `search_logs`, `error_summary` | Loki 로그 |
+| mcp-k8s | `get_pod_status`, `get_events`, `describe_deployment`, `rollout_history` | 쿠버네티스 API |
 
-공통: 결과는 JSON 한 덩어리, 12,000자 넘으면 자르고 "범위를 좁혀 다시 조회" 안내를 붙인다.
-
-## 요청 하나가 거치는 검사
+에이전트의 요청 하나는 아래 검사를 차례로 통과해야 데이터까지 닿는다.
 
 ```mermaid
 flowchart LR
-  A[agent<br/>aiops] -->|1. NetworkPolicy<br/>aiops ns 만 8080| H[2. Host 헤더<br/>허용 목록]
-  H --> B[3. Bearer 토큰<br/>hmac 비교]
-  B --> V[4. 입력 검사<br/>ns 허용 목록 · 기간 · 개수]
-  V --> Q[쿼리 조립<br/>서버가 직접]
-  Q -->|5. RBAC get/list<br/>+ 이그레스 1곳| D[(Prometheus / Loki / API 서버)]
+  A[agent<br/>aiops ns] -->|1. 네트워크 정책<br/>aiops ns 만 허용| H[2. Host 헤더<br/>허용 목록]
+  H --> B[3. 토큰 확인]
+  B --> V[4. 입력 검사<br/>ns · 기간 · 개수]
+  V --> Q[쿼리는<br/>서버가 직접 조립]
+  Q -->|5. 읽기 권한만<br/>나가는 곳 1곳| D[(Prometheus / Loki / API 서버)]
   Q --> C[6. 결과 12,000자 제한]
 ```
 
-하나가 뚫려도 다음 단계가 막는다. 예를 들어 토큰이 새도 demo ns 밖은 4번(코드)과 5번(RBAC)에서 막힌다.
+검사가 여러 겹인 이유는 하나가 뚫려도 다음 단계가 막게 하려는 것이다. 예를 들어 토큰이 새더라도 `demo` 네임스페이스 밖의 데이터는 4번(코드의 허용 목록)과 5번(쿠버네티스 권한)에서 막힌다.
 
-![Hubble 에서 본 mcp ns](images/hubble-mcp.png)
+실제 예로, 에이전트가 mcp-loki 에 `service="demo-app"`, 검색어 `"error"` 를 넘기면 서버가 `{namespace="demo", pod=~"demo-app-..."}` 형태의 LogQL 을 직접 만들어 Loki 에 묻는다. 에이전트가 `aiops` 네임스페이스를 달라고 하면 Loki 까지 가지도 않고 "입력 오류" 를 돌려준다.
 
-Hubble 서비스 맵 (11-26). 들어오는 건 agent(aiops)와 메트릭 수집(prometheus → 9090)뿐이고, 나가는 건 각 서버가 맡은 백엔드 하나씩이다 (mcp-prometheus → prometheus:9090, mcp-loki → loki:3100). mcp-k8s 의 API 서버 연결은 서비스 맵에 따로 그려지지 않는다.
+## 한 일
 
-## 구현
+**데이터 소스마다 서버를 따로 만들었다.** 서버 하나에 도구를 다 넣으면 그 서버가 Prometheus, Loki, 쿠버네티스 API 에 모두 접근해야 한다. 나눠 두면 mcp-k8s 만 API 서버에, mcp-loki 만 Loki 에 닿는다. 권한(쿠버네티스 RBAC: 누가 어떤 리소스에 무엇을 할 수 있는지 정하는 규칙)과 네트워크 정책을 서버 단위로 최소화할 수 있다. mcp-k8s 의 권한은 get/list 뿐이고 Secret 은 아예 볼 수 없다.
 
-- **SDK**: 공식 Python MCP SDK **2.3.0**. 2.x 에서 `FastMCP` 가 `mcp.server.mcpserver.MCPServer` 로 바뀌었다 (`mcp.server.fastmcp` import 는 오류).
-- **전송**: Streamable HTTP `:8080/mcp`, `stateless_http=True`, `json_response=True`. 서버가 세션을 들고 있지 않아 재시작, 복제본 증가에 영향이 없다.
-- **인증**: `mcp_common.BearerAuth` (ASGI 미들웨어). `Authorization: Bearer <MCP_TOKEN>` 이 아니면 401. 토큰이 없거나 32자 미만이면 **서버가 시작하지 않는다** (실수로 무인증 배포 방지). `/healthz` 만 예외.
-- **Host 검사**: SDK 의 DNS rebinding 방지가 기본으로 켜져 있어 Host 헤더가 허용 목록에 없으면 거절한다. `serve()` 가 `<svc>`, `<svc>.mcp.svc(.cluster.local)`, localhost 를 `:*` 포트 패턴으로 등록한다.
-- **메트릭**: `:9090/metrics` — `mcp_tool_calls_total{tool,status}`, `mcp_tool_duration_seconds`, `mcp_auth_failures_total`.
-- **감사 로그**: 도구 호출마다 JSON 한 줄 (tool, status, seconds, args) → Alloy → Loki.
-- **오류 처리**: 범위 밖 입력은 `ToolInputError` → "입력 오류: …" 문자열로 모델에게 돌려준다 (모델이 고쳐서 다시 부름). 백엔드 예외도 문자열로 바꿔 서버는 죽지 않는다.
-- **공통 패키지 빌드**: 각 서버 Dockerfile 이 `COPY --from=mcp-common` 으로 가져온다. CI 의 build-push-action 에 `build-contexts: mcp-common=services/mcp-common`. `mcp-common` 이 바뀌면 `services/mcp-*` 를 모두 다시 빌드한다.
-  로컬: `docker build --build-context mcp-common=services/mcp-common services/mcp-loki`
+**쿼리는 AI 가 아니라 서버가 만든다.** 특히 Loki 는 모델이 LogQL 을 직접 쓰지 않는다. 서버가 서비스 이름과 검색어를 받아 쿼리를 조립하고, 값은 문자열로 이스케이프한다. 네임스페이스는 허용 목록(`demo`)으로 검사한다. 프롬프트 인젝션으로 "다른 네임스페이스도 보여 줘" 라고 해도 범위가 넓어지지 않는다.
 
-### Loki 라벨 주의
+**결과 크기에 상한을 뒀다.** LLM 에 들어가는 글자 수가 곧 비용이다. 메트릭은 시계열 20개, 점 60개까지만 주고 나머지는 최소·최대·평균·마지막 값 같은 요약으로 바꾼다. 로그는 100줄, 한 줄 600자까지다. 응답이 12,000자를 넘으면 자르고 "범위를 좁혀 다시 조회하라" 는 안내를 붙인다. 조회 기간도 메트릭 360분, 로그 120분으로 제한했다.
 
-Alloy 가 붙이는 `service_name` 은 **컨테이너 이름**(`app`)이라 서비스 구분이 안 된다.
-그래서 `service` 인자는 파드 이름 접두어로 고른다: `{namespace="demo", pod=~"demo-app-[a-z0-9]+(-[a-z0-9]+)?"}`.
-모델은 LogQL 을 직접 쓰지 않는다. 서버가 라벨과 검색어를 받아 쿼리를 만들고(값은 JSON 문자열로 이스케이프), ns 를 허용 목록으로 검사한다 → 다른 ns 로그를 볼 수 없다.
+**토큰 없이는 아무것도 못 한다.** 모든 요청은 `Authorization: Bearer <토큰>` 헤더가 있어야 하고, 없거나 틀리면 401 이다. 토큰이 아예 없거나 32자보다 짧으면 서버가 시작하지 않게 했다. 실수로 인증 없이 배포되는 일을 막기 위해서다. 헬스 체크(`/healthz`)만 예외다.
 
-## 설계 결정
+**잘못된 입력은 에러가 아니라 안내로 돌려준다.** 허용 범위 밖의 입력이 오면 서버가 죽거나 예외를 던지지 않고 "입력 오류: …" 라는 문장을 모델에게 돌려준다. 모델은 그걸 읽고 고쳐서 다시 부른다. 백엔드에서 난 에러도 문자열로 바꿔서 서버는 계속 살아 있다.
 
-| 결정 | 이유 |
-|---|---|
-| 데이터 소스별 서버 분리 | 권한(RBAC, 네트워크)을 서버 단위로 최소화. mcp-k8s 만 API 서버에, mcp-loki 만 Loki 에 닿는다 |
-| 쿼리를 서버가 조립 (Loki), ns 허용 목록 (전부) | RBAC/네트워크와 코드의 이중 제한. 프롬프트 인젝션으로 범위를 넓힐 수 없다 |
-| 결과 크기 상한 | LLM 입력 토큰 = 비용. 큰 결과는 요약 통계(min/max/avg/last)와 줄인 값만 |
-| stateless | 세션 고정(sticky) 불필요, 파드 교체 중에도 요청이 깨지지 않음 |
+**서버가 상태를 갖지 않게 했다.** HTTP 로 요청 하나에 응답 하나만 주고 세션을 기억하지 않는다(stateless). 그래서 파드를 재시작하거나 늘려도 요청이 깨지지 않고, 특정 파드에 요청을 고정할 필요도 없다.
 
-### A2A 검토 (2026-11-26)
+**누가 무엇을 불렀는지 남긴다.** 도구 호출마다 도구 이름, 결과, 걸린 시간, 인자를 JSON 한 줄로 로그에 남겨 Loki 에서 감사 기록으로 본다. 호출 수, 걸린 시간, 인증 실패 수는 Prometheus 메트릭으로도 낸다.
 
-- MCP 는 에이전트 → **도구**, A2A 는 에이전트 → **에이전트** 위임 규약이다. A2A 로 바꾸면 "조회 도구"가 각자 LLM 을 가진 "조회 에이전트"가 된다.
-- 보안: A2A 도 인증은 HTTP 계층(OAuth2, Bearer, mTLS)이라 이득이 없고, 하위 에이전트마다 LLM 이 생겨 **프롬프트 인젝션이 닿는 곳이 늘어난다**. 결정적 코드 도구가 감사와 검증이 쉽다.
-- 비용: 하위 에이전트마다 LLM 호출이 생겨 조사 1건 토큰이 대략 2~4배. MCP 도구는 토큰 비용 0 (결과 크기만 관리).
-- A2A 가 맞는 자리: 외부 에이전트가 이 Copilot 에 조사를 맡길 때, 에이전트 **앞단**에 붙인다. 지금 호출자는 n8n 하나라 REST 로 충분.
-- 추가 강화 후보: 정적 Bearer 토큰 대신 projected SA 토큰(audience, 1시간 만료) + TokenReview 검증. homelab 에 `system:auth-delegator` 바인딩이 필요해 보류.
+**공통 코드는 한 패키지로.** 인증, Host 검사, 결과 자르기, 로그 같은 공통 부분은 `mcp-common` 에 모았다. 각 서버 이미지가 빌드할 때 이 패키지를 함께 가져가고, `mcp-common` 이 바뀌면 CI 가 MCP 서버 이미지를 모두 다시 빌드한다 ([이미지 CI](이미지-CI)).
 
-## 검증 (2026-11-26, 로컬 + 클러스터 포트포워드)
+## 결과
 
-- 토큰 없음 → 401, 허용 밖 ns(`aiops`) → "입력 오류", 잘못된 service 이름 → "입력 오류"
-- 9개 도구 모두 MCP 클라이언트(`mcp.Client` + `streamable_http_client`)로 호출 성공
+클러스터에 배포한 뒤 확인한 것:
+
+- 9개 도구 모두 MCP 클라이언트로 호출 성공.
+- 토큰이 없거나 틀리면 401.
+- 허용 밖 네임스페이스(`aiops`)나 없는 서비스 이름을 넣으면 "입력 오류".
+- `demo` 네임스페이스의 파드는 mcp 와 agent 에 접근할 수 없음.
+- 에이전트가 나갈 수 있는 곳은 `api.anthropic.com`, mcp, Tempo 뿐. 시험 삼아 보낸 google 트래픽은 Hubble 에서 DROPPED 로 찍혔다.
+
+![Hubble 에서 본 mcp 네임스페이스](images/hubble-mcp.png)
+
+*Hubble(Cilium 의 네트워크 관측 도구) 서비스 맵 (11-26). 들어오는 화살표는 agent(aiops)와 Prometheus 의 메트릭 수집(9090)뿐이다. 나가는 화살표는 서버마다 자기가 맡은 백엔드 하나씩이다: mcp-prometheus → prometheus:9090, mcp-loki → loki:3100. mcp-k8s 의 API 서버 연결은 서비스 맵에 따로 그려지지 않는다.*
+
+## 겪은 문제
+
+**SDK 2.x 에서 import 가 깨졌다.** 예제대로 `mcp.server.fastmcp` 를 import 하면 오류가 났다. 공식 Python MCP SDK 2.x 에서 `FastMCP` 가 `mcp.server.mcpserver.MCPServer` 로 옮겨졌기 때문이다. 새 경로로 바꿨다.
+
+**Host 헤더 때문에 요청이 거절됐다.** SDK 는 DNS rebinding 공격을 막으려고 Host 헤더가 허용 목록에 없으면 요청을 거절한다. 클러스터 안에서는 `mcp-loki`, `mcp-loki.mcp.svc.cluster.local` 처럼 여러 이름으로 불리기 때문에, 서버가 뜰 때 자기 서비스 이름의 여러 형태와 localhost 를 허용 목록에 넣도록 했다.
+
+**Loki 에서 서비스 구분이 안 됐다.** 로그 수집기(Alloy)가 붙이는 `service_name` 라벨이 서비스 이름이 아니라 컨테이너 이름(`app`)이었다. 모든 서비스가 `app` 으로 보이는 셈이다. 그래서 서비스는 파드 이름 앞부분(`demo-app-...`)으로 고르도록 쿼리를 바꿨다.
+
+## 기술 선택
+
+**A2A 대신 MCP 를 유지했다.** A2A 는 에이전트가 다른 에이전트에게 일을 맡기는 규약이고, MCP 는 에이전트가 도구를 부르는 규약이다. A2A 로 바꾸면 "로그 조회 도구" 가 각자 LLM 을 가진 "로그 조회 에이전트" 가 된다. 검토해 보니 손해가 컸다.
+
+| | MCP (도구) | A2A (하위 에이전트) |
+|---|---|---|
+| 인증 | HTTP 계층 (Bearer 등) | 마찬가지로 HTTP 계층. 이득 없음 |
+| 프롬프트 인젝션 | LLM 은 에이전트 하나 | 하위 에이전트마다 LLM 이 생겨 노출 면이 넓어짐 |
+| 비용 | 도구 자체는 토큰 0 | 조사 1건 토큰이 대략 2~4배 |
+| 검증 | 결정적인 코드라 감사·테스트가 쉬움 | LLM 응답이라 매번 다를 수 있음 |
+
+A2A 가 맞는 자리는 외부 에이전트가 이 코파일럿에 조사를 맡기는 경우다. 그때는 에이전트 앞단에 붙이면 된다. 지금은 호출자가 n8n 하나라 REST 로 충분하다.
+
+**토큰 방식은 나중에 강화할 여지가 있다.** 지금은 고정 토큰이다. 쿠버네티스가 발급하는 1시간짜리 서비스 어카운트 토큰을 서버가 검증하는 방식이 더 안전하지만, 홈랩 플랫폼 쪽에 추가 권한 바인딩이 필요해 보류했다.
