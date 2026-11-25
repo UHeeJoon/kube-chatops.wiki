@@ -5,12 +5,28 @@ Slack 에서 쿠버네티스 장애를 조사하고, **사람이 승인한 조�
 
 ## 구조
 
+```mermaid
+flowchart LR
+  U([운영자]) <-->|Slack| GW[chat-gateway<br/>Socket Mode]
+  GW <--> N8N[n8n<br/>워크플로 · 승인 버튼]
+  N8N -->|/route /investigate| AG[agent<br/>LangGraph + Claude]
+  AG -->|읽기만| MP[mcp-prometheus]
+  AG --> ML[mcp-loki]
+  AG --> MK[mcp-k8s]
+  AG -.->|Day 4~5| MA[mcp-anomaly / mcp-runbook]
+  N8N ==>|승인 후에만<br/>restart · rollback · scale| K8S[(demo 워크로드)]
+  MP --> PR[(Prometheus)]
+  ML --> LO[(Loki)]
+  MK --> K8S
+
+  classDef done fill:#d1fae5,stroke:#059669;
+  classDef todo fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:4;
+  class AG,MP,ML,MK done;
+  class GW,MA todo;
 ```
-Slack ─(Socket Mode)─ chat-gateway ─ n8n ─ LangGraph agent ─ MCP 서버들
-                                      │        prometheus / loki / k8s / anomaly / runbook
-                                      └─ 승인 후 실행 (restart, rollback, scale) + 감사 로그
-MLOps: Prometheus 메트릭 → Argo Workflows 학습 → MLflow 등록 → KServe 서빙 → mcp-anomaly
-```
+
+초록은 배포된 것(11-26 기준), 점선은 아직 만들지 않은 것.
+MLOps 쪽은 Prometheus 메트릭 → Argo Workflows 학습 → MLflow 등록 → KServe 서빙 → mcp-anomaly 순서로 붙는다 (Day 4).
 
 | 원칙 | 이유 |
 |---|---|

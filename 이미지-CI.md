@@ -4,14 +4,18 @@
 
 ## 흐름
 
+```mermaid
+flowchart LR
+  P[main push<br/>services/** demo/**] --> C[changes<br/>바뀐 폴더 찾기]
+  C --> B[build matrix<br/>buildx → ghcr.io]
+  B --> S[cosign keyless 서명<br/>digest 기준]
+  S --> U[bump<br/>배포 저장소 digest 교체]
+  U --> D[배포 저장소 CI<br/>서명 검증]
+  D --> R[release 승격]
+  R --> A[Argo CD 동기화]
 ```
-main push (services/**, demo/**)
- → changes: 바뀐 서비스 폴더 찾기 (Dockerfile 이 있는 services/*, demo/*)
- → build (서비스별 matrix): buildx 빌드 → ghcr.io/uheejoon/kube-chatops/<폴더명>:<커밋SHA> push
-                            → cosign keyless 서명 (digest 기준)
- → bump: kube-chatops-deploy 를 clone 해서 매니페스트의 같은 이미지 digest 를 새 값으로 바꾸고 push
- → (배포 저장소 CI 가 서명 검증 후 release 로 승격 → Argo CD 배포)
-```
+
+`mcp-common` 이 바뀌면 `services/mcp-*` 전부가 빌드 대상에 들어간다. 커밋 하나에 이미지 4개가 같이 올라가는 경우가 이것이다.
 
 ## 설정과 이유
 

@@ -13,6 +13,24 @@
 
 공통: 결과는 JSON 한 덩어리, 12,000자 넘으면 자르고 "범위를 좁혀 다시 조회" 안내를 붙인다.
 
+## 요청 하나가 거치는 검사
+
+```mermaid
+flowchart LR
+  A[agent<br/>aiops] -->|1. NetworkPolicy<br/>aiops ns 만 8080| H[2. Host 헤더<br/>허용 목록]
+  H --> B[3. Bearer 토큰<br/>hmac 비교]
+  B --> V[4. 입력 검사<br/>ns 허용 목록 · 기간 · 개수]
+  V --> Q[쿼리 조립<br/>서버가 직접]
+  Q -->|5. RBAC get/list<br/>+ 이그레스 1곳| D[(Prometheus / Loki / API 서버)]
+  Q --> C[6. 결과 12,000자 제한]
+```
+
+하나가 뚫려도 다음 단계가 막는다. 예를 들어 토큰이 새도 demo ns 밖은 4번(코드)과 5번(RBAC)에서 막힌다.
+
+![Hubble 에서 본 mcp ns](images/hubble-mcp.png)
+
+Hubble 서비스 맵 (11-26). 들어오는 건 agent(aiops)와 메트릭 수집(prometheus → 9090)뿐이고, 나가는 건 각 서버가 맡은 백엔드 하나씩이다 (mcp-prometheus → prometheus:9090, mcp-loki → loki:3100). mcp-k8s 의 API 서버 연결은 서비스 맵에 따로 그려지지 않는다.
+
 ## 어떻게
 
 - **SDK**: 공식 Python MCP SDK **2.3.0**. 2.x 에서 `FastMCP` 가 `mcp.server.mcpserver.MCPServer` 로 바뀌었다 (`mcp.server.fastmcp` import 는 오류).
