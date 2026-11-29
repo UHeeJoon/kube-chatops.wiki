@@ -18,7 +18,8 @@
 flowchart LR
   U([운영자]) <-->|Slack| GW[chat-gateway<br/>Socket Mode]
   GW <--> N8N[n8n<br/>워크플로 · 승인 버튼]
-  N8N -->|/route /investigate| AG[agent<br/>LangGraph + Claude]
+  N8N -->|"/route · /jobs"| AG[agent<br/>LangGraph + Claude<br/>작업 대기열]
+  AG -->|"조사 결과 webhook"| N8N
   AG -->|읽기만| MP[mcp-prometheus]
   AG --> ML[mcp-loki]
   AG --> MK[mcp-k8s]
