@@ -1,7 +1,7 @@
 # 이미지 CI
 
-> main 에 push 하면 바뀐 서비스만 컨테이너 이미지로 만들어 서명하고, 배포 저장소의 이미지 주소까지 자동으로 바꿔 주는 파이프라인.
-> 기간 11-25 ~ 11-26 · GitHub Actions, Docker buildx, ghcr.io, cosign (keyless), gitleaks, ruff · 코드 `.github/workflows/build.yml`, `.github/workflows/test.yml`
+> main 에 push 하면 시험을 통과한 커밋에서 바뀐 서비스만 컨테이너 이미지로 만들어 서명하고, 배포 저장소의 이미지 주소까지 자동으로 바꿔 주는 파이프라인.
+> 기간 11-25 ~ 12-03 · GitHub Actions, Docker buildx, ghcr.io, cosign (keyless), gitleaks, ruff · 코드 `.github/workflows/build.yml`, `.github/workflows/test.yml`
 
 ## 풀려는 문제
 
@@ -13,7 +13,8 @@
 
 ```mermaid
 flowchart LR
-  P[main push<br/>services/** demo/**] --> C[바뀐 폴더 찾기]
+  P[main push<br/>services/** demo/** ml/**] --> T[시험<br/>test.yml]
+  T -->|통과| C[바뀐 폴더 찾기]
   C --> B[바뀐 서비스만 빌드<br/>ghcr.io 에 올림]
   B --> S[cosign 서명<br/>digest 기준]
   S --> U[배포 저장소의<br/>digest 교체 커밋]
@@ -22,17 +23,17 @@ flowchart LR
   R --> A[Argo CD 가<br/>클러스터에 반영]
 ```
 
-왼쪽 다섯 단계가 이 저장소의 일이고, 서명 검증부터는 [kube-chatops-deploy](https://github.com/UHeeJoon/kube-chatops-deploy/wiki) 저장소의 일이다.
+배포 저장소의 digest 를 바꾸는 커밋까지가 이 저장소의 일이고, 서명 검증부터는 [kube-chatops-deploy](https://github.com/UHeeJoon/kube-chatops-deploy/wiki) 저장소의 일이다.
 
 실제 예로, 11-26 에 에이전트 코드만 고친 커밋(`825ad91`)을 push 하자 agent 이미지 하나만 빌드되고, 배포 저장소에 `chore(agent): 이미지 갱신 825ad91` 커밋이 자동으로 올라갔다. 바로 다음 커밋(`cccfab0`)은 에이전트와 공통 패키지 `mcp-common` 을 함께 고쳤는데, 이때는 agent 와 MCP 서버 3개까지 이미지 4개가 같이 빌드되어 `chore(agent mcp-k8s mcp-loki mcp-prometheus): 이미지 갱신 cccfab0` 커밋이 생겼다.
 
 ## 한 일
 
-**바뀐 폴더만 빌드한다.** 직전 push 와 비교해 `services/` 나 `demo/` 아래에서 바뀐 폴더를 찾고, 그중 Dockerfile 이 있는 것만 빌드 목록(matrix)에 넣어 병렬로 빌드한다. 서비스가 늘어도 빌드 시간이 같이 늘지 않는다. 워크플로 파일 자체가 바뀌었거나 수동 실행에서 "전부" 를 고르면 모두 다시 빌드한다.
+**바뀐 폴더만 빌드한다.** 직전 push 와 비교해 `services/`, `demo/`, `ml/` 아래에서 바뀐 폴더를 찾고, 그중 Dockerfile 이 있는 것만 빌드 목록(matrix)에 넣어 병렬로 빌드한다. 서비스가 늘어도 빌드 시간이 같이 늘지 않는다. 워크플로 파일 자체가 바뀌었거나 수동 실행에서 "전부" 를 고르면 모두 다시 빌드한다.
 
 **설정 파일 없이 규칙만으로 서비스를 추가한다.** 이미지 이름은 폴더 이름이다 (`demo/demo-app` → `ghcr.io/uheejoon/kube-chatops/demo-app`). 새 서비스는 폴더와 Dockerfile 만 만들면 CI 가 알아서 집어 간다.
 
-**공통 패키지가 바뀌면 쓰는 쪽을 모두 다시 빌드한다.** MCP 서버 3개는 공통 패키지 `mcp-common` 을 함께 쓴다. 이 패키지는 이미지가 아니라서 위 규칙으로는 잡히지 않는다. 그래서 `mcp-common` 이 바뀌면 `services/mcp-*` 를 모두 빌드 대상에 넣고, 빌드할 때 공통 패키지 폴더를 추가 빌드 컨텍스트로 넘겨 각 Dockerfile 이 가져가게 했다.
+**공통 패키지가 바뀌면 쓰는 쪽을 모두 다시 빌드한다.** MCP 서버들은 공통 패키지 `mcp-common` 을 함께 쓴다. 이 패키지는 이미지가 아니라서 위 규칙으로는 잡히지 않는다. 그래서 `mcp-common` 이 바뀌면 `services/mcp-*` 를 모두 빌드 대상에 넣고, 빌드할 때 공통 패키지 폴더를 추가 빌드 컨텍스트로 넘겨 각 Dockerfile 이 가져가게 했다.
 
 **키 없이 서명한다.** cosign 의 keyless 서명을 썼다. 따로 서명 키를 보관하지 않고, GitHub Actions 가 발급하는 신원 토큰(OIDC)으로 짧게 유효한 인증서를 받아 서명한다. 서명 기록은 공개 투명성 로그(Rekor)에 남는다. 결과적으로 "이 이미지는 UHeeJoon/kube-chatops 저장소의 main 브랜치 워크플로가 만들었다" 는 것이 증명된다. 관리할 비밀 키가 없으니 키가 새는 일도 없다.
 
@@ -42,7 +43,7 @@ flowchart LR
 
 **레지스트리 인증을 없앴다.** 이미지는 GitHub 의 ghcr.io 에 올리고, 패키지를 Public 으로 바꿔 두었다. 클러스터가 이미지를 받을 때 별도 pull secret 이 필요 없다.
 
-**최소한의 검사.** 별도 워크플로(`test.yml`)에서 push 와 PR 마다 gitleaks 로 비밀 값이 커밋되지 않았는지, ruff 로 문법 오류나 정의되지 않은 이름 같은 명백한 버그가 없는지만 본다.
+**최소한의 검사에서 시작했다.** 별도 워크플로(`test.yml`)에서 push 와 PR 마다 gitleaks 로 비밀 값이 커밋되지 않았는지, ruff 로 문법 오류나 정의되지 않은 이름 같은 명백한 버그가 없는지만 봤다. 지금은 같은 워크플로가 서비스별 시험도 돌린다 (아래 "시험을 통과한 커밋만 빌드한다").
 
 ## 결과
 
@@ -53,6 +54,18 @@ flowchart LR
 --certificate-identity-regexp '^https://github\.com/UHeeJoon/kube-chatops/\.github/workflows/.+@refs/heads/main$'
 --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
+
+## 시험을 통과한 커밋만 빌드한다 (12-03)
+
+**문제.** 시험과 빌드가 서로 모르는 두 워크플로였다. 시험이 실패한 커밋도 이미지가 되고, 서명되고, 배포 저장소까지 갔다. 서명은 "이 저장소의 main 에서 나왔다" 만 증명하지 "시험을 통과했다" 는 증명하지 않는다. 한편 프로젝트가 자라면서 시험은 검사 두 개에서 꽤 늘어 있었는데, 그 결과가 배포를 막지 못하고 있었다.
+
+**고친 것.**
+
+- 빌드 워크플로가 `test.yml` 을 그대로 불러 먼저 돌리고, 통과해야 빌드한다. 시험이 실패하면 digest 반영도 하지 않는다.
+- 서비스 하나의 빌드가 실패해도 성공한 서비스는 반영한다. 전에는 하나가 실패하면 같이 바뀐 다른 서비스도 배포되지 않았다.
+- 쓰는 action 을 태그가 아니라 커밋 SHA 로 고정했다. 태그는 나중에 다른 코드를 가리키도록 바뀔 수 있다. 이미지를 digest 로 고정하는 것과 같은 이유다.
+
+지금 `test.yml` 이 돌리는 것은 이렇다. 비밀 값 검사와 ruff, 이상 탐지 학습·서빙 계약·정책 제안 학습 시험, MCP 서버마다 "범위 밖 요청을 거절하는가" 시험과 chat-gateway 단위 시험, mcp-runbook 의 Rust 단위 테스트, n8n 워크플로(생성 결과가 저장소의 JSON 과 같은지, Code 노드를 꺼내 가짜 입력으로 돌린 판단 시험), 에이전트 시험(작업 대기열은 실제 PostgreSQL 에서).
 
 ## 겪은 문제
 
