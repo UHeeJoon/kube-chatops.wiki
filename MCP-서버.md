@@ -1,7 +1,7 @@
 # MCP 서버
 
-> AI 에이전트가 클러스터의 메트릭·로그·파드 상태를 **읽기만** 할 수 있게 해 주는 도구 서버. 에이전트가 클러스터를 보는 유일한 통로다. 이 페이지는 처음 만든 세 서버(Prometheus, Loki, 쿠버네티스)를 중심으로 쓴다. 뒤에 더한 `mcp-anomaly` 는 [이상 탐지 모델](이상-탐지-모델), `mcp-runbook` 은 [런북 검색 (RAG)](런북-검색-RAG) 에 있다.
-> 기간 11-26 ~ 12-04 · Python, MCP SDK 2.3, Prometheus, Loki, Kubernetes API · 코드 `services/mcp-prometheus`, `services/mcp-loki`, `services/mcp-k8s`, 공통 `services/mcp-common`
+> AI 에이전트가 클러스터의 메트릭·로그·파드 상태를 **읽기만** 할 수 있게 해 주는 도구 서버. 에이전트가 클러스터를 보는 유일한 통로다. 이 페이지는 조회 서버 `mcp-observe`(쿠버네티스, Prometheus, Loki)를 중심으로 쓴다. 처음에는 Python 서버 셋이었고, 12-11 에 Rust 서버 하나로 합쳤다. 메모리는 셋 합 252Mi 에서 파드당 4.5Mi 가 됐다. `mcp-anomaly` 는 [이상 탐지 모델](이상-탐지-모델), `mcp-runbook` 은 [런북 검색 (RAG)](런북-검색-RAG) 에 있다.
+> 기간 11-26 ~ 12-12 · Rust (axum, rmcp, kube, promql-parser), 처음 판은 Python MCP SDK 2.3 · Prometheus, Loki, Kubernetes API · 코드 `services/mcp-observe`, `services/mcp-runbook`, `mcp-anomaly` 용 공통 패키지 `services/mcp-common`
 
 ## 풀려는 문제
 
@@ -12,13 +12,13 @@
 
 ## 동작 방식
 
-서버는 데이터 소스마다 하나씩이고, 쓰기 기능은 하나도 없다. 처음에는 위의 셋(도구 9개)이었고, 지금은 다섯(도구 17개)이다.
+서버는 셋이고 도구는 18개다. 쓰기 기능은 하나도 없다. `mcp-observe` 는 한 프로세스가 데이터 소스마다 엔드포인트를 따로 연다(`/k8s/mcp`, `/prometheus/mcp`, `/loki/mcp`). 그래서 에이전트에게는 지금도 조회 서버 셋으로 보이고, 도구 이름도 `k8s__get_pod_status` 처럼 처음과 같다.
 
-| 서버 | 도구 | 읽는 곳 |
+| 서버 · 엔드포인트 | 도구 | 읽는 곳 |
 |---|---|---|
-| mcp-prometheus | `query_instant`, `query_range`, `list_firing_alerts` | Prometheus 메트릭과 알림 |
-| mcp-loki | `search_logs`, `error_summary`, `security_events`, `waf_blocks` | Loki 로그, Tetragon 보안 이벤트, 웹 방화벽 차단 기록 |
-| mcp-k8s | `get_pod_status`, `get_events`, `describe_deployment`, `rollout_history` | 쿠버네티스 API |
+| mcp-observe `/prometheus` | `query_instant`, `query_range`, `list_firing_alerts` | Prometheus 메트릭과 알림 |
+| mcp-observe `/loki` | `search_logs`, `error_summary`, `security_events`, `waf_blocks`, `runtime_judgements` | Loki 로그, Tetragon 보안 이벤트, 웹 방화벽 차단 기록, [런타임 이상 판단](런타임-이상-판단) 기록 |
+| mcp-observe `/k8s` | `get_pod_status`, `get_events`, `describe_deployment`, `rollout_history` | 쿠버네티스 API |
 | mcp-anomaly | `detect_anomalies` | Prometheus 지표를 이상 탐지 모델(KServe)로 채점 |
 | mcp-runbook | `search_runbooks`, `similar_incidents`, `incident_lookup`, `recent_incidents`, `get_document` | 런북과 사건 기록 (PostgreSQL, pgvector) |
 
@@ -36,11 +36,11 @@ flowchart LR
 
 검사가 여러 겹인 이유는 하나가 뚫려도 다음 단계가 막게 하려는 것이다. 예를 들어 토큰이 새더라도 `demo` 네임스페이스 밖의 데이터는 4번(코드의 허용 목록)과 5번(쿠버네티스 권한)에서 막힌다.
 
-실제 예로, 에이전트가 mcp-loki 에 `service="demo-app"`, 검색어 `"error"` 를 넘기면 서버가 `{namespace="demo", pod=~"demo-app-..."}` 형태의 LogQL 을 직접 만들어 Loki 에 묻는다. 에이전트가 `aiops` 네임스페이스를 달라고 하면 Loki 까지 가지도 않고 "입력 오류" 를 돌려준다.
+실제 예로, 에이전트가 Loki 엔드포인트에 `service="demo-app"`, 검색어 `"error"` 를 넘기면 서버가 `{namespace="demo", pod=~"demo-app-..."}` 형태의 LogQL 을 직접 만들어 Loki 에 묻는다. 에이전트가 `aiops` 네임스페이스를 달라고 하면 Loki 까지 가지도 않고 "입력 오류" 를 돌려준다.
 
 ## 한 일
 
-**데이터 소스마다 서버를 따로 만들었다.** 서버 하나에 도구를 다 넣으면 그 서버가 Prometheus, Loki, 쿠버네티스 API 에 모두 접근해야 한다. 나눠 두면 mcp-k8s 만 API 서버에, mcp-loki 만 Loki 에 닿는다. 권한(쿠버네티스 RBAC: 누가 어떤 리소스에 무엇을 할 수 있는지 정하는 규칙)과 네트워크 정책을 서버 단위로 최소화할 수 있다. mcp-k8s 의 권한은 get/list 뿐이고 Secret 은 아예 볼 수 없다.
+**처음에는 데이터 소스마다 서버를 따로 만들었다.** 나눠 두면 쿠버네티스 서버만 API 서버에, Loki 서버만 Loki 에 닿는다. 그러면 권한(쿠버네티스 RBAC)과 네트워크 정책을 서버 단위로 최소화할 수 있다. 12-11 에 셋을 `mcp-observe` 하나로 합치면서도 이 원칙은 코드 경로 단위로 남겼다. 쿠버네티스 토큰은 k8s 도구 넷에서만 쓰고, 다른 경로에서는 kube 클라이언트를 만들지 않는다. 쿠버네티스 권한은 demo 의 get/list 뿐이고 Secret 은 아예 볼 수 없다. 아래 "Rust 서버 하나로 합치기" 에 자세히 있다.
 
 **쿼리는 AI 가 아니라 서버가 만든다.** 특히 Loki 는 모델이 LogQL 을 직접 쓰지 않는다. 서버가 서비스 이름과 검색어를 받아 쿼리를 조립하고, 값은 문자열로 이스케이프한다. 네임스페이스는 허용 목록(`demo`)으로 검사한다. 프롬프트 인젝션으로 "다른 네임스페이스도 보여 줘" 라고 해도 범위가 넓어지지 않는다.
 
@@ -54,7 +54,7 @@ flowchart LR
 
 **누가 무엇을 불렀는지 남긴다.** 도구 호출마다 도구 이름, 결과, 걸린 시간, 인자를 JSON 한 줄로 로그에 남겨 Loki 에서 감사 기록으로 본다. 호출 수, 걸린 시간, 인증 실패 수는 Prometheus 메트릭으로도 낸다.
 
-**공통 코드는 한 패키지로.** 인증, Host 검사, 결과 자르기, 로그 같은 공통 부분은 `mcp-common` 에 모았다. 각 서버 이미지가 빌드할 때 이 패키지를 함께 가져가고, `mcp-common` 이 바뀌면 CI 가 MCP 서버 이미지를 모두 다시 빌드한다 ([이미지 CI](이미지-CI)).
+**공통 코드는 한 곳에.** 인증, Host 검사, 결과 자르기, 로그 같은 공통 부분은 Python 서버용 `mcp-common` 에 모았다. 지금은 `mcp-anomaly` 만 이 패키지를 쓴다. `mcp-common` 이 바뀌면 CI 가 그 이미지를 다시 빌드한다 ([이미지 CI](이미지-CI)). `mcp-observe` 는 같은 검사를 Rust 로 옮겨 자기 안에 둔다.
 
 ## 결과
 
@@ -86,6 +86,38 @@ flowchart LR
 
 **사건 기록에도 범위가 생겼다 (12-04).** mcp-runbook 의 사건 도구 넷(`similar_incidents`, `incident_lookup`, `recent_incidents`, `get_document`)은 `namespaces` 인자를 받는다. 값을 주면 그 네임스페이스의 사건만 돌려주고, 범위 밖 문서는 "없는 문서" 로 답한다. 이 값은 모델이 정하지 않는다. 묻는 사람의 권한으로 조회해야 하는 질문에서는 에이전트가 도구를 부르기 직전에 그 사람의 범위로 덮어쓴다 ([에이전트](에이전트)). 런북 검색(`search_runbooks`)은 누구에게나 같은 문서라 범위가 없다.
 
+## Rust 서버 하나로 합치기 (12-11)
+
+**문제.** 조회 서버 셋은 하는 일이 같은 모양이었다. 입력을 검사하고, 백엔드에 GET 하고, JSON 을 줄인다. 그런데 Python 런타임이 세 벌 떠 있었다. 서버마다 메모리 요청 96Mi, 한도 256Mi 였다. 조회 범위 검사도 세 곳에 나뉘어 있었다.
+
+**한 일.** `services/mcp-observe` 를 Rust 로 새로 썼다. 도구 12개의 이름, 인자, 기본값, 설명 글, 결과 모양은 그대로 옮겼다. 그래서 에이전트 쪽에서 바뀐 것은 주소 셋과 토큰 출처뿐이다.
+
+- **응답은 한 번만 받고, 필요한 필드만 빌려 읽는다.** 백엔드 응답은 16MiB 상한까지만 받는다. 넘으면 읽기를 멈추고 "범위를 좁혀 다시 조회" 를 돌려준다. 문자열은 복사하지 않고 원본을 빌려 읽는다(`Cow`). Prometheus 라벨은 파싱하지 않고 그대로 넘긴다(`RawValue`). 시계열은 개수만 세고 보여 줄 20개만 파싱한다. 쿠버네티스 객체는 전체 타입 대신 필요한 필드만 가진 구조체로 읽는다.
+- **코드 규칙을 CI 에서 막는다.** `unsafe` 를 금지했다. `unwrap`, `panic`, 범위 밖 인덱싱, 한글 중간 자르기(`string_slice`)를 clippy 에서 실패로 처리한다. 그래서 잘못된 입력 하나로 서버가 죽는 길이 없다. cargo-deny 로 알려진 취약점, 라이선스, 의존성 출처를 본다. `kube` 는 3.x 에 알려진 취약점(RUSTSEC-2026-0600)이 있어 고친 5.3 을 쓴다.
+- **합치면서 생긴 위험은 레플리카로 막는다.** 파드 하나가 죽으면 조회 도구가 다 멈춘다. 그래서 레플리카 2개와 PodDisruptionBudget(`minAvailable: 1`)을 뒀다. 둘을 합쳐도 예전 셋보다 메모리가 훨씬 적다.
+- **입력 검사는 같은 시험을 통과한다.** 범위 밖 값 10가지와 PromQL 통과 11개·거절 20개 시험을 그대로 옮겼다. 시험은 모두 47개다. 독립 검토에서 나온 것도 고쳤다. 정수 인자를 느슨하게 받기, 웹 방화벽 기록의 null 값, Loki 동시 질의 4개 제한, `/healthz` 를 한도 밖에 두기, 브라우저 Origin 거절이다.
+
+**전환 순서.** 새 서버를 먼저 띄우고, 에이전트를 다음 커밋에서 옮겼다. 옛 서버 셋은 하루 동안 두고 비교한 뒤 12-12 에 지웠다(코드, 배포, Vault 키, Argo 앱).
+
+| | 옛 Python 서버 셋 | mcp-observe |
+|---|---|---|
+| 메모리 | 셋 합 252Mi | 파드당 3.3~4.5Mi |
+| p95 (도구별) | prom 0.048초, k8s `get_pod_status` 0.168초, loki 0.05~0.09초 | 모든 도구 0.05초 미만 |
+| 오류 | 0 (하루) | 0 (전환 뒤 4.5시간 47건) |
+| 인증 | 토큰 없음·틀림 401 | 401, 본문 64KiB 넘으면 413 |
+
+**mcp-runbook 메모리도 줄였다.** 런북 검색 서버는 이미 Rust 였다. 메모리 대부분은 코드가 아니라 임베딩 모델과 ONNX 런타임 몫이었다. 세 가지를 바꿨다.
+
+- **int8 모델.** 같은 모델의 int8 판(113MiB, fp32 448MiB)을 저장소 커밋과 sha256 으로 고정해 빌드 때 받는다.
+- **한 건씩 임베딩.** 동적 양자화는 묶음마다 값 범위를 다시 잡는다. 그래서 같은 글도 함께 넣은 글에 따라 벡터가 달라진다. 질의와 청크를 모두 한 건씩 돌린다.
+- **ONNX 런타임 메모리 아레나 끄기.** 한 번 커진 메모리를 놓지 않는 할당기를 껐다.
+
+결과는 아래와 같다.
+
+- 메모리: 965Mi → 648Mi. 최고치는 1,173Mi → 672Mi 다.
+- 다시 색인: 런북 20개에 16초 걸린다.
+- 검색 품질: 운영 recall@3 0.98 이다. 알림 이름 질문 17개는 모두 1순위가 정답이었다. 런북을 보지 않고 쓴 질문(heldout)은 0.86 이다. 통과 기준을 넘어서 fp32 로 되돌리지 않았다.
+
 ## 기술 선택
 
 **A2A 대신 MCP 를 유지했다.** A2A 는 에이전트가 다른 에이전트에게 일을 맡기는 규약이고, MCP 는 에이전트가 도구를 부르는 규약이다. A2A 로 바꾸면 "로그 조회 도구" 가 각자 LLM 을 가진 "로그 조회 에이전트" 가 된다. 검토해 보니 손해가 컸다.
@@ -98,5 +130,7 @@ flowchart LR
 | 검증 | 결정적인 코드라 감사·테스트가 쉬움 | LLM 응답이라 매번 다를 수 있음 |
 
 A2A 가 맞는 자리는 외부 에이전트가 이 코파일럿에 조사를 맡기는 경우다. 그때는 에이전트 앞단에 붙이면 된다. 지금은 호출자가 n8n 하나라 REST 로 충분하다.
+
+**Rust 로 바꾼 곳은 조회 서버뿐이다.** 에이전트는 LangGraph·Anthropic SDK 생태계에 묶여 있어 그대로 둔다. `mcp-anomaly` 도 그대로 둔다. 피처 계산이 학습 코드와 같아야 학습·서빙 불일치가 생기지 않기 때문이다. Slack·GitHub 자격 증명을 쥔 chat-gateway 는 이득이 크지만, 수정 루프 설계를 먼저 정한 뒤 따로 계획한다.
 
 **토큰 방식은 나중에 강화할 여지가 있다.** 지금은 고정 토큰이다. 쿠버네티스가 발급하는 1시간짜리 서비스 어카운트 토큰을 서버가 검증하는 방식이 더 안전하지만, 홈랩 플랫폼 쪽에 추가 권한 바인딩이 필요해 보류했다.
