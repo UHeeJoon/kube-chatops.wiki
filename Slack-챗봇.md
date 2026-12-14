@@ -1,7 +1,7 @@
 # Slack 챗봇
 
 > Slack 에서 봇을 멘션하거나 장애 알림이 뜨면, 같은 스레드에 AI 조사 결과가 달린다. 단순한 질문에는 한두 줄로, 장애에는 원인과 근거를 정리한 보고서로 답한다.
-> 기간 11-26 ~ 12-12 · Python, slack-bolt (Socket Mode), n8n 2.49.6, Claude API, Prometheus Alertmanager · 코드 `services/chat-gateway`, `n8n/`
+> 기간 11-26 ~ 12-12 · Python, slack-bolt (Socket Mode), n8n 2.49.6, Claude API, Prometheus Alertmanager · 코드 `services/chat-gateway-rs` (처음엔 Python `services/chat-gateway` 로 만들고 Rust 로 옮김), `n8n/`
 
 ## 풀려는 문제
 
